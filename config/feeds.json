@@ -1,0 +1,32 @@
+[
+  {
+    "id": "kbs",
+    "name": "KBS",
+    "rss_url": "https://news.kbs.co.kr/rss/rss.xml"
+  },
+  {
+    "id": "mbc",
+    "name": "MBC",
+    "rss_url": "https://imnews.imbc.com/rss/news/news_00.xml"
+  },
+  {
+    "id": "sbs",
+    "name": "SBS",
+    "rss_url": "https://news.sbs.co.kr/news/SectionRssFeed.do?sectionId=01"
+  },
+  {
+    "id": "yonhap",
+    "name": "연합뉴스",
+    "rss_url": "https://www.yna.co.kr/rss/news.xml"
+  },
+  {
+    "id": "hani",
+    "name": "한겨레",
+    "rss_url": "https://www.hani.co.kr/rss/"
+  },
+  {
+    "id": "chosun",
+    "name": "조선일보",
+    "rss_url": "https://www.chosun.com/arc/outboundfeeds/rss/?outputType=xml"
+  }
+]
