@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import logging
 from pathlib import Path
 
 from news_collector.app import NewsCollector
@@ -47,13 +48,39 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Parse RSS and build records without fetching article pages.",
     )
+    collect.add_argument(
+        "--summary-method",
+        choices=["none", "extractive", "llm"],
+        default="extractive",
+        help="Summary generation method. llm is reserved for the next implementation step.",
+    )
+    collect.add_argument(
+        "--summary-max-chars",
+        type=int,
+        default=None,
+        help="Maximum summary length in characters. Keeps whole summary sentences when possible.",
+    )
+    collect.add_argument(
+        "--log-level",
+        choices=["DEBUG", "INFO", "WARNING", "ERROR"],
+        default="INFO",
+        help="Logging verbosity.",
+    )
     return parser
 
 
 def run_collect(args: argparse.Namespace) -> int:
+    configure_logging(args.log_level)
     sources = load_feed_sources(args.feeds)
+    if args.summary_method == "llm":
+        raise SystemExit("LLM summary is not implemented yet. Use --summary-method extractive or none.")
     collector = NewsCollector(sources=sources)
-    result = collector.collect(limit_per_feed=args.limit, skip_fetch=args.skip_fetch)
+    result = collector.collect(
+        limit_per_feed=args.limit,
+        skip_fetch=args.skip_fetch,
+        summary_method=args.summary_method,
+        summary_max_chars=args.summary_max_chars,
+    )
     count = write_jsonl(result.records, args.output)
 
     print(
@@ -62,6 +89,14 @@ def run_collect(args: argparse.Namespace) -> int:
         f"output={args.output}"
     )
     return 0
+
+
+def configure_logging(level: str) -> None:
+    logging.basicConfig(
+        level=getattr(logging, level),
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+        datefmt="%H:%M:%S",
+    )
 
 
 if __name__ == "__main__":

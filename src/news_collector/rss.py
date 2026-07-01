@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+import logging
 from time import struct_time
 from typing import Any
 
@@ -10,10 +11,14 @@ import feedparser
 
 from news_collector.models import FeedSource
 
+logger = logging.getLogger(__name__)
+
 
 def parse_feed(source: FeedSource, limit: int | None = None) -> list[dict[str, Any]]:
+    logger.info("rss fetch start source=%s url=%s limit=%s", source.id, source.rss_url, limit)
     parsed = feedparser.parse(source.rss_url)
     entries = parsed.entries[:limit] if limit is not None else parsed.entries
+    logger.info("rss fetch done source=%s entries=%d total_entries=%d", source.id, len(entries), len(parsed.entries))
     return [normalize_entry(source, entry) for entry in entries]
 
 

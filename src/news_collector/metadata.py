@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 from datetime import datetime
+import re
+import logging
+import warnings
 from zoneinfo import ZoneInfo
 
 from news_collector.fetcher import FetchedArticle
@@ -8,6 +11,9 @@ from news_collector.models import ArticleRecord
 
 
 KST = ZoneInfo("Asia/Seoul")
+logger = logging.getLogger(__name__)
+KSS_SUMMARY_BACKENDS = ("fast", "punct")
+warnings.filterwarnings("ignore", message="overflow encountered in scalar add", category=RuntimeWarning, module=r"pecab\._tokenizer")
 
 
 def build_record(
@@ -15,6 +21,8 @@ def build_record(
     fetched: FetchedArticle | None,
     fetch_status: str,
     fetch_error: str | None = None,
+    summary_method: str = "extractive",
+    summary_max_chars: int | None = None,
 ) -> ArticleRecord:
     now = datetime.now(tz=KST).isoformat(timespec="seconds")
     source = rss_entry["source"]
@@ -26,6 +34,7 @@ def build_record(
         rss_entry.get("title"),
     )
     text = normalize_text(getattr(fetched, "text", None) if fetched else None)
+    summary = make_summary(text, method=summary_method, max_chars=summary_max_chars, title=title)
     description = first_non_empty(
         getattr(fetched, "description", None) if fetched else None,
         rss_entry.get("description"),
@@ -51,6 +60,7 @@ def build_record(
         authors=authors,
         language=getattr(fetched, "language", None) if fetched else None,
         description=description,
+        summary=summary,
         text=text,
         image_url=getattr(fetched, "image_url", None) if fetched else None,
         top_image_url=getattr(fetched, "main_image", None) if fetched else None,
@@ -102,3 +112,266 @@ def to_isoformat(value: object | None) -> str | None:
     if isinstance(value, datetime):
         return value.isoformat()
     return str(value)
+
+SUMMARY_PARAGRAPH_COUNT = 3
+SUMMARY_MIN_PARAGRAPHS = 2
+SUMMARY_TOKEN_PATTERN = re.compile(r"[0-9A-Za-z가-힣]{2,}")
+SUMMARY_ALLOWED_CHARS_PATTERN = re.compile(r"[^0-9A-Za-z가-힣 .,!?;:\-()\[\]\n]")
+QUOTE_PREFIX_PATTERN = re.compile(r"^\[[^\]]{1,40}[:：]")
+BOILERPLATE_SUMMARY_PATTERNS = (
+    "영상취재", "영상편집", "제보는", "저작권자", "무단 전재", "AI 학습",
+    "전체 내용을 이해하기 위해서는", "이미지 확대", "기자입니다", "특파원입니다",
+)
+SIMILAR_SENTENCE_THRESHOLD = 0.82
+
+SUMMARY_STOPWORDS = {
+    "그리고", "그러나", "하지만", "또한", "관련", "이번", "지난", "있는", "없는",
+    "했다", "한다", "있다", "없다", "된다", "대한", "위해", "통해", "대해",
+}
+
+
+def make_summary(text: str | None, method: str = "extractive", max_chars: int | None = None, title: str | None = None) -> str | None:
+    if method == "none":
+        return None
+    if method == "extractive":
+        return make_extractive_summary(text, max_chars=max_chars, title=title)
+    if method == "llm":
+        raise NotImplementedError("LLM summary is not implemented yet.")
+    raise ValueError(f"Unsupported summary method: {method}")
+
+
+def make_extractive_summary(text: str | None, max_paragraphs: int = SUMMARY_PARAGRAPH_COUNT, max_chars: int | None = None, title: str | None = None) -> str | None:
+    candidate_count = max(max_paragraphs, 5) if max_chars else max_paragraphs
+    kss_summary = make_kss_extractive_summary(text, max_sentences=candidate_count, max_chars=max_chars, title=title)
+    if kss_summary:
+        return kss_summary
+    cleaned = clean_summary_text(text)
+    paragraphs = split_summary_paragraphs(cleaned)
+    paragraphs = filter_summary_candidates(paragraphs, title=title)
+    if not paragraphs:
+        return None
+    if len(paragraphs) <= SUMMARY_MIN_PARAGRAPHS:
+        return fit_summary_to_max_chars("\n".join(paragraphs), max_chars, title=title)
+
+    frequencies = build_token_frequencies(paragraphs)
+    if not frequencies:
+        return fit_summary_to_max_chars("\n".join(paragraphs[:candidate_count]), max_chars, title=title)
+
+    ranked = sorted(
+        enumerate(paragraphs),
+        key=lambda item: score_paragraph(item[1], frequencies),
+        reverse=True,
+    )
+    selected_indexes = sorted(index for index, _ in ranked[:max_paragraphs])
+    return fit_summary_to_max_chars("\n".join(paragraphs[index] for index in selected_indexes), max_chars, title=title)
+
+
+def make_kss_extractive_summary(text: str | None, max_sentences: int = SUMMARY_PARAGRAPH_COUNT, max_chars: int | None = None, title: str | None = None) -> str | None:
+    cleaned = clean_summary_text(text)
+    if not cleaned:
+        return None
+
+    try:
+        from kss import Kss
+    except ImportError:
+        return None
+
+    try:
+        clean_news = Kss("clean_news")
+        summarize_sentences = Kss("summarize_sentences")
+        cleaned_news = clean_news(cleaned, min_sentences=3, num_workers=1, verbose=False)
+        cleaned_news = clean_summary_text(cleaned_news)
+        if not cleaned_news:
+            return None
+
+        sentences = None
+        for backend in KSS_SUMMARY_BACKENDS:
+            try:
+                sentences = summarize_sentences(
+                    cleaned_news,
+                    backend=backend,
+                    max_sentences=max_sentences,
+                    num_workers=1,
+                    strip=True,
+                )
+                break
+            except Exception as exc:
+                logger.warning("kss summarize failed backend=%s error=%s", backend, exc)
+        if sentences is None:
+            return None
+    except Exception as exc:
+        logger.warning("kss summary failed error=%s", exc)
+        return None
+
+    if isinstance(sentences, str):
+        candidates = [sentences]
+    else:
+        candidates = list(sentences or [])
+
+    selected = filter_summary_candidates(candidates, title=title)
+    return fit_summary_to_max_chars("\n".join(selected), max_chars, title=title) or None
+
+
+def filter_summary_candidates(candidates: list[str], title: str | None = None) -> list[str]:
+    selected: list[str] = []
+    selected_keys: set[str] = set()
+    selected_tokens: list[set[str]] = []
+    title_key = make_sentence_key(title or "")
+    title_tokens = set(tokenize_summary_text(title or ""))
+
+    for candidate in candidates:
+        normalized = clean_summary_text(candidate)
+        if not normalized or is_bad_summary_candidate(normalized):
+            continue
+
+        key = make_sentence_key(normalized)
+
+        if not key or key in selected_keys:
+            continue
+
+        tokens = set(tokenize_summary_text(normalized))
+        if is_title_like_candidate(key, tokens, title_key, title_tokens):
+            continue
+        if is_similar_to_selected(tokens, selected_tokens):
+            continue
+
+        selected.append(normalized)
+        selected_keys.add(key)
+        selected_tokens.append(tokens)
+
+    return selected
+
+
+def is_bad_summary_candidate(text: str) -> bool:
+    normalized = text.strip()
+    if len(normalized) < 12:
+        return True
+    if QUOTE_PREFIX_PATTERN.search(normalized):
+        return True
+    return any(pattern in normalized for pattern in BOILERPLATE_SUMMARY_PATTERNS)
+
+
+def make_sentence_key(text: str) -> str:
+    return "".join(re.findall(r"[0-9A-Za-z가-힣]+", text.lower()))
+
+
+def is_title_like_candidate(candidate_key: str, candidate_tokens: set[str], title_key: str, title_tokens: set[str]) -> bool:
+    if not title_key:
+        return False
+    if candidate_key == title_key:
+        return True
+    if candidate_key and (candidate_key in title_key or title_key in candidate_key):
+        shorter = min(len(candidate_key), len(title_key))
+        longer = max(len(candidate_key), len(title_key))
+        if shorter >= 12 and shorter / longer >= 0.72:
+            return True
+    if len(candidate_tokens) < 4 or len(title_tokens) < 4:
+        return False
+    intersection = len(candidate_tokens & title_tokens)
+    union = len(candidate_tokens | title_tokens)
+    return bool(union and intersection / union >= 0.72)
+
+
+def is_similar_to_selected(tokens: set[str], selected_tokens: list[set[str]]) -> bool:
+    if not tokens:
+        return False
+    if len(tokens) < 5:
+        return False
+    for previous in selected_tokens:
+        if not previous:
+            continue
+        if len(previous) < 5:
+            continue
+        intersection = len(tokens & previous)
+        union = len(tokens | previous)
+        if union and intersection / union >= SIMILAR_SENTENCE_THRESHOLD:
+            return True
+    return False
+
+
+def fit_summary_to_max_chars(summary: str | None, max_chars: int | None, title: str | None = None) -> str | None:
+    normalized = clean_summary_text(summary)
+    if not normalized:
+        return None
+    candidates = filter_summary_candidates(split_summary_paragraphs(normalized), title=title)
+    if candidates:
+        normalized = "\n".join(candidates)
+    if max_chars is None or max_chars <= 0 or len(normalized) <= max_chars:
+        return normalized
+
+    selected: list[str] = []
+    current_length = 0
+    for candidate in split_summary_paragraphs(normalized):
+        candidate_length = len(candidate)
+        separator_length = 1 if selected else 0
+        if current_length + separator_length + candidate_length <= max_chars:
+            selected.append(candidate)
+            current_length += separator_length + candidate_length
+            continue
+        if selected:
+            break
+        return truncate_at_sentence_boundary(candidate, max_chars)
+
+    return "\n".join(selected) or truncate_at_sentence_boundary(normalized, max_chars)
+
+
+def truncate_at_sentence_boundary(text: str, max_chars: int) -> str | None:
+    normalized = clean_summary_text(text)
+    if not normalized:
+        return None
+    if len(normalized) <= max_chars:
+        return normalized
+
+    boundary = max(
+        normalized.rfind(".", 0, max_chars + 1),
+        normalized.rfind("?", 0, max_chars + 1),
+        normalized.rfind("!", 0, max_chars + 1),
+        normalized.rfind("다.", 0, max_chars + 1),
+        normalized.rfind("요.", 0, max_chars + 1),
+    )
+    if boundary >= max(20, max_chars // 2):
+        if normalized[boundary : boundary + 2] in {"다.", "요."}:
+            return normalized[: boundary + 2].strip()
+        return normalized[: boundary + 1].strip()
+
+    suffix = "..."
+    if max_chars <= len(suffix):
+        return normalized[:max_chars]
+    return normalized[: max_chars - len(suffix)].rstrip() + suffix
+
+
+def clean_summary_text(text: str | None) -> str | None:
+    if not text:
+        return None
+    cleaned = SUMMARY_ALLOWED_CHARS_PATTERN.sub(" ", text)
+    return "\n".join(" ".join(line.split()) for line in cleaned.splitlines() if line.strip()) or None
+
+
+def split_summary_paragraphs(text: str | None) -> list[str]:
+    if not text:
+        return []
+    return [paragraph for paragraph in text.splitlines() if paragraph.strip()]
+
+
+def build_token_frequencies(paragraphs: list[str]) -> dict[str, int]:
+    frequencies: dict[str, int] = {}
+    for paragraph in paragraphs:
+        for token in tokenize_summary_text(paragraph):
+            frequencies[token] = frequencies.get(token, 0) + 1
+    return frequencies
+
+
+def tokenize_summary_text(text: str) -> list[str]:
+    tokens = [token.lower() for token in SUMMARY_TOKEN_PATTERN.findall(text)]
+    return [token for token in tokens if token not in SUMMARY_STOPWORDS]
+
+
+def score_paragraph(paragraph: str, frequencies: dict[str, int]) -> float:
+    tokens = tokenize_summary_text(paragraph)
+    if not tokens:
+        return False
+    if len(tokens) < 5:
+        return 0.0
+    score = sum(frequencies.get(token, 0) for token in tokens) / len(tokens)
+    length_penalty = max(1.0, len(paragraph) / 600)
+    return score / length_penalty

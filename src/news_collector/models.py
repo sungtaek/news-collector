@@ -23,6 +23,7 @@ class ArticleRecord:
     authors: list[str] = field(default_factory=list)
     language: str | None = None
     description: str | None = None
+    summary: str | None = None
     text: str | None = None
     image_url: str | None = None
     top_image_url: str | None = None
