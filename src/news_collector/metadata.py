@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 import re
 import logging
+import os
 import warnings
 from zoneinfo import ZoneInfo
 
@@ -14,6 +15,9 @@ KST = ZoneInfo("Asia/Seoul")
 logger = logging.getLogger(__name__)
 KSS_SUMMARY_BACKENDS = ("fast", "punct")
 warnings.filterwarnings("ignore", message="overflow encountered in scalar add", category=RuntimeWarning, module=r"pecab\._tokenizer")
+DEFAULT_LLM_MODEL = "gpt-5.4-mini"
+DEFAULT_LLM_TIMEOUT_SECONDS = 30
+DEFAULT_LLM_INPUT_MAX_CHARS = 12000
 
 
 def build_record(
@@ -136,8 +140,84 @@ def make_summary(text: str | None, method: str = "extractive", max_chars: int | 
     if method == "extractive":
         return make_extractive_summary(text, max_chars=max_chars, title=title)
     if method == "llm":
-        raise NotImplementedError("LLM summary is not implemented yet.")
+        return make_llm_summary(text, max_chars=max_chars, title=title)
     raise ValueError(f"Unsupported summary method: {method}")
+
+
+def make_llm_summary(text: str | None, max_chars: int | None = None, title: str | None = None) -> str | None:
+    cleaned = clean_summary_text(text)
+    if not cleaned:
+        return None
+
+    api_key = os.environ.get("OPENAI_API_KEY")
+    if not api_key:
+        raise RuntimeError("OPENAI_API_KEY is required for --summary-method llm.")
+
+    try:
+        from openai import OpenAI, OpenAIError
+    except ImportError as exc:
+        raise RuntimeError("The openai package is required for --summary-method llm. Install project dependencies again.") from exc
+
+    model = os.environ.get("NEWS_COLLECTOR_LLM_MODEL", DEFAULT_LLM_MODEL)
+    timeout = parse_positive_int_env("NEWS_COLLECTOR_LLM_TIMEOUT_SECONDS", DEFAULT_LLM_TIMEOUT_SECONDS)
+    input_max_chars = parse_positive_int_env("NEWS_COLLECTOR_LLM_INPUT_MAX_CHARS", DEFAULT_LLM_INPUT_MAX_CHARS)
+    prompt_text = truncate_llm_input(cleaned, input_max_chars)
+    target_chars = max_chars if max_chars and max_chars > 0 else 500
+
+    client = OpenAI(api_key=api_key, timeout=timeout)
+    try:
+        response = client.chat.completions.create(
+            model=model,
+            messages=[
+                {
+                    "role": "system",
+                    "content": (
+                        "You summarize Korean news articles. "
+                        "Return only a concise Korean summary, without bullets, labels, quotes, or commentary."
+                    ),
+                },
+                {
+                    "role": "user",
+                    "content": (
+                        f"제목: {title or '제목 없음'}\n"
+                        f"요약 길이: {target_chars}자 이내\n"
+                        "본문에서 확인되는 핵심 사실만 2~3문장으로 요약하세요.\n\n"
+                        f"{prompt_text}"
+                    ),
+                },
+            ],
+            temperature=0.2,
+        )
+    except OpenAIError as exc:
+        raise RuntimeError(f"LLM summary request failed error={exc}") from exc
+
+    try:
+        summary = response.choices[0].message.content
+    except (AttributeError, IndexError, TypeError) as exc:
+        raise RuntimeError("LLM summary response did not contain choices[0].message.content.") from exc
+
+    return fit_summary_to_max_chars(summary, max_chars, title=title)
+
+
+def parse_positive_int_env(name: str, default: int) -> int:
+    raw_value = os.environ.get(name)
+    if not raw_value:
+        return default
+    try:
+        value = int(raw_value)
+    except ValueError:
+        logger.warning("invalid integer env=%s value=%r default=%d", name, raw_value, default)
+        return default
+    if value <= 0:
+        logger.warning("non-positive integer env=%s value=%r default=%d", name, raw_value, default)
+        return default
+    return value
+
+
+def truncate_llm_input(text: str, max_chars: int) -> str:
+    if len(text) <= max_chars:
+        return text
+    return text[:max_chars].rstrip()
 
 
 def make_extractive_summary(text: str | None, max_paragraphs: int = SUMMARY_PARAGRAPH_COUNT, max_chars: int | None = None, title: str | None = None) -> str | None:

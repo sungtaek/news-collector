@@ -9,12 +9,12 @@
 - `trafilatura`/`readability` 기반 기사 본문 추출
 - RSS/원문 기반 메타데이터 생성
 - KSS 기반 추출식 요약 생성
+- OpenAI Chat Completions 기반 LLM 요약 생성
 - JSONL 파일 저장
 
 아직 포함하지 않은 범위:
 
 - DB 적재
-- LLM/모델 기반 고급 요약
 - 스케줄러/워크플로 엔진
 
 ## 설치
@@ -47,11 +47,24 @@ Python 모듈로 직접 실행할 수도 있습니다.
 python -m news_collector.cli collect --limit 5 --output data/articles.jsonl
 ```
 
-요약 생성 방식은 `--summary-method`로 선택합니다. 현재는 `extractive`와 `none`을 사용할 수 있고, `llm`은 다음 구현 단계용 옵션입니다.
+요약 생성 방식은 `--summary-method`로 선택합니다. `extractive`, `llm`, `none`을 사용할 수 있습니다.
 
 ```bash
 news-collector collect --limit 5 --summary-method extractive --summary-max-chars 200 --output data/articles.jsonl
 ```
+
+LLM 요약은 OpenAI Python SDK로 Chat Completions API를 호출합니다.
+
+```bash
+export OPENAI_API_KEY="..."
+news-collector collect --limit 5 --summary-method llm --summary-max-chars 300 --output data/articles.jsonl
+```
+
+환경변수로 모델과 요청 제한을 조정할 수 있습니다.
+
+- `NEWS_COLLECTOR_LLM_MODEL`: 기본값 `gpt-5.4-mini`
+- `NEWS_COLLECTOR_LLM_TIMEOUT_SECONDS`: 기본값 `30`
+- `NEWS_COLLECTOR_LLM_INPUT_MAX_CHARS`: 기본값 `12000`
 
 네트워크 fetch 없이 RSS 파싱과 메타데이터 생성 흐름만 확인하려면:
 

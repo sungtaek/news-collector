@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import os
 import sys
 import types
 import unittest
+from unittest.mock import patch
 
 from news_collector.fetcher import count_paragraphs, is_failed_extraction, normalize_text
 from news_collector.metadata import clean_summary_text, filter_summary_candidates, fit_summary_to_max_chars, make_summary
@@ -125,6 +127,51 @@ class ExtractionQualityTests(unittest.TestCase):
 
     def test_make_summary_can_be_disabled(self) -> None:
         self.assertIsNone(make_summary("본문", method="none"))
+
+    def test_make_llm_summary_requires_api_key(self) -> None:
+        with patch.dict(os.environ, {}, clear=True):
+            with self.assertRaisesRegex(RuntimeError, "OPENAI_API_KEY"):
+                make_summary("충분한 기사 본문입니다.", method="llm")
+
+    def test_make_llm_summary_calls_openai_sdk(self) -> None:
+        captured = {}
+        fake_openai = types.ModuleType("openai")
+
+        class FakeMessage:
+            content = "정부는 새 정책을 발표했고 업계는 후속 조치를 검토하고 있습니다."
+
+        class FakeChoice:
+            message = FakeMessage()
+
+        class FakeResponse:
+            choices = [FakeChoice()]
+
+        class FakeCompletions:
+            def create(self, **kwargs):
+                captured["create_kwargs"] = kwargs
+                return FakeResponse()
+
+        class FakeChat:
+            def __init__(self) -> None:
+                self.completions = FakeCompletions()
+
+        class FakeOpenAI:
+            def __init__(self, **kwargs) -> None:
+                captured["client_kwargs"] = kwargs
+                self.chat = FakeChat()
+
+        fake_openai.OpenAI = FakeOpenAI
+        fake_openai.OpenAIError = Exception
+
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "test-key", "NEWS_COLLECTOR_LLM_MODEL": "test-model"}, clear=True):
+            with patch.dict(sys.modules, {"openai": fake_openai}):
+                summary = make_summary("정부는 오늘 새 정책을 발표했습니다. 업계는 후속 조치를 검토하고 있습니다.", method="llm", max_chars=80, title="새 정책 발표")
+
+        self.assertEqual(summary, "정부는 새 정책을 발표했고 업계는 후속 조치를 검토하고 있습니다.")
+        self.assertEqual(captured["client_kwargs"], {"api_key": "test-key", "timeout": 30})
+        self.assertEqual(captured["create_kwargs"]["model"], "test-model")
+        self.assertEqual(captured["create_kwargs"]["temperature"], 0.2)
+        self.assertIn("요약 길이: 80자 이내", captured["create_kwargs"]["messages"][1]["content"])
 
 
 if __name__ == "__main__":

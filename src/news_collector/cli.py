@@ -52,7 +52,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--summary-method",
         choices=["none", "extractive", "llm"],
         default="extractive",
-        help="Summary generation method. llm is reserved for the next implementation step.",
+        help="Summary generation method. llm uses OpenAI Chat Completions with OPENAI_API_KEY.",
     )
     collect.add_argument(
         "--summary-max-chars",
@@ -72,8 +72,6 @@ def build_parser() -> argparse.ArgumentParser:
 def run_collect(args: argparse.Namespace) -> int:
     configure_logging(args.log_level)
     sources = load_feed_sources(args.feeds)
-    if args.summary_method == "llm":
-        raise SystemExit("LLM summary is not implemented yet. Use --summary-method extractive or none.")
     collector = NewsCollector(sources=sources)
     result = collector.collect(
         limit_per_feed=args.limit,
