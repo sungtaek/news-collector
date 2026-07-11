@@ -18,6 +18,8 @@ warnings.filterwarnings("ignore", message="overflow encountered in scalar add", 
 DEFAULT_LLM_MODEL = "gpt-5.4-mini"
 DEFAULT_LLM_TIMEOUT_SECONDS = 30
 DEFAULT_LLM_INPUT_MAX_CHARS = 12000
+DEFAULT_LLM_MAX_TOKENS = 256
+DEFAULT_LOCAL_LLM_API_KEY = "local"
 
 
 def build_record(
@@ -149,9 +151,13 @@ def make_llm_summary(text: str | None, max_chars: int | None = None, title: str 
     if not cleaned:
         return None
 
-    api_key = os.environ.get("OPENAI_API_KEY")
+    base_url = os.environ.get("NEWS_COLLECTOR_LLM_BASE_URL")
+    api_key = os.environ.get("NEWS_COLLECTOR_LLM_API_KEY") or os.environ.get("OPENAI_API_KEY")
     if not api_key:
-        raise RuntimeError("OPENAI_API_KEY is required for --summary-method llm.")
+        if base_url:
+            api_key = DEFAULT_LOCAL_LLM_API_KEY
+        else:
+            raise RuntimeError("OPENAI_API_KEY is required for --summary-method llm.")
 
     try:
         from openai import OpenAI, OpenAIError
@@ -161,33 +167,44 @@ def make_llm_summary(text: str | None, max_chars: int | None = None, title: str 
     model = os.environ.get("NEWS_COLLECTOR_LLM_MODEL", DEFAULT_LLM_MODEL)
     timeout = parse_positive_int_env("NEWS_COLLECTOR_LLM_TIMEOUT_SECONDS", DEFAULT_LLM_TIMEOUT_SECONDS)
     input_max_chars = parse_positive_int_env("NEWS_COLLECTOR_LLM_INPUT_MAX_CHARS", DEFAULT_LLM_INPUT_MAX_CHARS)
+    max_tokens = parse_positive_int_env("NEWS_COLLECTOR_LLM_MAX_TOKENS", DEFAULT_LLM_MAX_TOKENS)
     prompt_text = truncate_llm_input(cleaned, input_max_chars)
     target_chars = max_chars if max_chars and max_chars > 0 else 500
+    user_prompt = build_llm_summary_prompt(
+        prompt_text,
+        title=title,
+        target_chars=target_chars,
+    )
 
-    client = OpenAI(api_key=api_key, timeout=timeout)
+    client_kwargs = {"api_key": api_key, "timeout": timeout}
+    if base_url:
+        client_kwargs["base_url"] = base_url
+    client = OpenAI(**client_kwargs)
+    request_kwargs = {
+        "model": model,
+        "messages": [
+            {
+                "role": "system",
+                "content": (
+                    "당신은 한국어 뉴스 요약기입니다. "
+                    "반드시 존댓말의 자연스러운 한국어 문장으로만 답하세요. "
+                    "목록, 제목, 따옴표, 설명, 추론 과정은 출력하지 마세요. "
+                    "고유명사, 약어, 단위가 아닌 영어 단어를 섞지 마세요."
+                ),
+            },
+            {
+                "role": "user",
+                "content": user_prompt,
+            },
+        ],
+        "temperature": 0.2,
+        "max_tokens": max_tokens,
+    }
+    extra_body = build_llm_extra_body(base_url)
+    if extra_body:
+        request_kwargs["extra_body"] = extra_body
     try:
-        response = client.chat.completions.create(
-            model=model,
-            messages=[
-                {
-                    "role": "system",
-                    "content": (
-                        "You summarize Korean news articles. "
-                        "Return only a concise Korean summary, without bullets, labels, quotes, or commentary."
-                    ),
-                },
-                {
-                    "role": "user",
-                    "content": (
-                        f"제목: {title or '제목 없음'}\n"
-                        f"요약 길이: {target_chars}자 이내\n"
-                        "본문에서 확인되는 핵심 사실만 2~3문장으로 요약하세요.\n\n"
-                        f"{prompt_text}"
-                    ),
-                },
-            ],
-            temperature=0.2,
-        )
+        response = client.chat.completions.create(**request_kwargs)
     except OpenAIError as exc:
         raise RuntimeError(f"LLM summary request failed error={exc}") from exc
 
@@ -197,6 +214,30 @@ def make_llm_summary(text: str | None, max_chars: int | None = None, title: str 
         raise RuntimeError("LLM summary response did not contain choices[0].message.content.") from exc
 
     return fit_summary_to_max_chars(summary, max_chars, title=title)
+
+
+def build_llm_extra_body(base_url: str | None) -> dict | None:
+    if not base_url:
+        return None
+    return {
+        "chat_template_kwargs": {
+            "enable_thinking": False,
+        }
+    }
+
+
+def build_llm_summary_prompt(prompt_text: str, title: str | None, target_chars: int) -> str:
+    return (
+        f"제목: {title or '제목 없음'}\n"
+        f"요약 길이: {target_chars}자 이내\n"
+        "아래는 기사 원문입니다.\n"
+        "원문에서 확인되는 핵심 사실만 사용해 2~3문장으로 요약하세요.\n"
+        "반드시 존댓말을 사용하세요.\n"
+        "원문에 없는 사실을 추가하지 마세요.\n"
+        "고유명사, 약어, 단위가 아닌 영어 단어를 사용하지 마세요.\n"
+        "추론 과정이나 설명을 출력하지 말고 최종 요약만 출력하세요.\n\n"
+        f"{prompt_text}"
+    )
 
 
 def parse_positive_int_env(name: str, default: int) -> int:

@@ -171,8 +171,67 @@ class ExtractionQualityTests(unittest.TestCase):
         self.assertEqual(captured["client_kwargs"], {"api_key": "test-key", "timeout": 30})
         self.assertEqual(captured["create_kwargs"]["model"], "test-model")
         self.assertEqual(captured["create_kwargs"]["temperature"], 0.2)
-        self.assertIn("요약 길이: 80자 이내", captured["create_kwargs"]["messages"][1]["content"])
+        self.assertEqual(captured["create_kwargs"]["max_tokens"], 256)
+        self.assertNotIn("extra_body", captured["create_kwargs"])
+        system_prompt = captured["create_kwargs"]["messages"][0]["content"]
+        user_prompt = captured["create_kwargs"]["messages"][1]["content"]
+        self.assertIn("존댓말", system_prompt)
+        self.assertIn("요약 길이: 80자 이내", user_prompt)
+        self.assertIn("아래는 기사 원문입니다", user_prompt)
+        self.assertIn("반드시 존댓말을 사용하세요", user_prompt)
 
+    def test_make_llm_summary_uses_local_openai_compatible_base_url(self) -> None:
+        captured = {}
+        fake_openai = types.ModuleType("openai")
+
+        class FakeMessage:
+            content = "로컬 모델이 기사 핵심을 한국어로 요약했습니다."
+
+        class FakeChoice:
+            message = FakeMessage()
+
+        class FakeResponse:
+            choices = [FakeChoice()]
+
+        class FakeCompletions:
+            def create(self, **kwargs):
+                captured["create_kwargs"] = kwargs
+                return FakeResponse()
+
+        class FakeChat:
+            def __init__(self) -> None:
+                self.completions = FakeCompletions()
+
+        class FakeOpenAI:
+            def __init__(self, **kwargs) -> None:
+                captured["client_kwargs"] = kwargs
+                self.chat = FakeChat()
+
+        fake_openai.OpenAI = FakeOpenAI
+        fake_openai.OpenAIError = Exception
+
+        with patch.dict(
+            os.environ,
+            {
+                "NEWS_COLLECTOR_LLM_BASE_URL": "http://127.0.0.1:8080/v1",
+                "NEWS_COLLECTOR_LLM_MODEL": "unsloth/Qwen3-1.7B-GGUF:Q4_K_M",
+            },
+            clear=True,
+        ):
+            with patch.dict(sys.modules, {"openai": fake_openai}):
+                summary = make_summary("기사 본문입니다. 로컬 모델 요약을 확인합니다.", method="llm")
+
+        self.assertEqual(summary, "로컬 모델이 기사 핵심을 한국어로 요약했습니다.")
+        self.assertEqual(
+            captured["client_kwargs"],
+            {"api_key": "local", "timeout": 30, "base_url": "http://127.0.0.1:8080/v1"},
+        )
+        self.assertEqual(captured["create_kwargs"]["model"], "unsloth/Qwen3-1.7B-GGUF:Q4_K_M")
+        self.assertEqual(
+            captured["create_kwargs"]["extra_body"],
+            {"chat_template_kwargs": {"enable_thinking": False}},
+        )
+        self.assertNotIn("/no_think", captured["create_kwargs"]["messages"][1]["content"])
 
 if __name__ == "__main__":
     unittest.main()
